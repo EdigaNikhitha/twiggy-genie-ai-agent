@@ -3,24 +3,33 @@ from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, Field
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from data_loader import load_dataset
 
+# MCP Server
+from mcp.server.fastmcp import FastMCP
+
+
+# ==========================================
+# APPLICATION
+# ==========================================
+
 app = FastAPI(
     title="Twiggy Genie AI Food Agent",
-    version="0.3.0"
+    version="1.0.0",
+    description="AI-powered food discovery and ordering API"
 )
 
-# Load dataset
+mcp = FastMCP("Twiggy Genie AI Food Agent")
+
 restaurants, dishes, intents = load_dataset()
 
-# In-memory storage
 users = {}
 carts = {}
 orders = {}
 confirmations = {}
 
-# Dataset lookup
 restaurant_map = {
     r.get("id"): r for r in restaurants
 }
@@ -30,13 +39,13 @@ dish_map = {
 }
 
 
-# -------------------------
+# ==========================================
 # MODELS
-# -------------------------
+# ==========================================
 
 class Profile(BaseModel):
     diet: str = "veg"
-    allergens: list[str] = []
+    allergens: list[str] = Field(default_factory=list)
     city: str = "Bengaluru"
     budget: float = 500
 
@@ -45,7 +54,7 @@ class SearchRequest(BaseModel):
     query: str = ""
     city: str = "Bengaluru"
     diet: str = "veg"
-    allergens: list[str] = []
+    allergens: list[str] = Field(default_factory=list)
     budget: float = 500
     cuisine: str = ""
 
@@ -63,11 +72,11 @@ class ConfirmRequest(BaseModel):
     confirmation_id: str
 
 
-# -------------------------
-# AUTH
-# -------------------------
+# ==========================================
+# AUTHENTICATION
+# ==========================================
 
-def get_user(authorization):
+def get_user(authorization: Optional[str]):
     if not authorization:
         raise HTTPException(
             status_code=401,
@@ -83,6 +92,11 @@ def get_user(authorization):
         )
 
     return users[token]
+
+
+def get_token(authorization: Optional[str]):
+    get_user(authorization)
+    return authorization.replace("Bearer ", "").strip()
 
 
 @app.post("/api/eval/token")
@@ -110,26 +124,38 @@ def signup(profile: Profile):
 
 
 @app.get("/api/profile")
-def get_profile(
-    authorization: str = Header(None)
-):
-    profile = get_user(authorization)
-    return profile
+def get_profile(authorization: str = Header(None)):
+    return get_user(authorization)
 
 
-# -------------------------
-# RESTAURANTS
-# -------------------------
+# ==========================================
+# HOME
+# ==========================================
 
 @app.get("/")
 def home():
     return {
-        "message": "Twiggy Genie AI Food Agent API",
+        "project": "Twiggy Genie AI Food Agent",
         "status": "running",
         "restaurants": len(restaurants),
-        "dishes": len(dishes)
+        "dishes": len(dishes),
+        "test_intents": len(intents),
+        "api_docs": "/docs",
+        "mcp_endpoint": "/mcp"
     }
 
+
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "dataset_loaded": len(restaurants) > 0 and len(dishes) > 0
+    }
+
+
+# ==========================================
+# RESTAURANTS
+# ==========================================
 
 @app.get("/api/restaurants")
 def get_restaurants(city: str = ""):
@@ -158,9 +184,9 @@ def get_menu(restaurant_id: str):
     ]
 
 
-# -------------------------
-# DIET AND ALLERGEN SAFETY
-# -------------------------
+# ==========================================
+# DIET / ALLERGEN SAFETY
+# ==========================================
 
 def safe_dish(dish, profile):
     diet = profile.get("diet", "veg").lower()
@@ -190,18 +216,27 @@ def safe_dish(dish, profile):
     return True
 
 
-# -------------------------
+# ==========================================
 # SEARCH
-# -------------------------
+# ==========================================
 
-@app.post("/api/search")
-def search_food(
-    request: SearchRequest,
-    authorization: str = Header(None)
+def search_food_data(
+    query="",
+    city="",
+    diet="veg",
+    allergens=None,
+    budget=500,
+    cuisine=""
 ):
-    profile = get_user(authorization)
-
+    allergens = allergens or []
     result = []
+
+    profile = {
+        "diet": diet,
+        "allergens": allergens
+    }
+
+    query = query.lower().strip()
 
     for dish in dishes:
         restaurant = restaurant_map.get(
@@ -211,22 +246,25 @@ def search_food(
         if not safe_dish(dish, profile):
             continue
 
-        if dish.get("price", 0) > request.budget:
+        price = dish.get("price", 0)
+
+        if price > budget:
             continue
 
-        if request.city and restaurant.get("city", "").lower() != request.city.lower():
-            continue
+        if city:
+            if restaurant.get("city", "").lower() != city.lower():
+                continue
 
-        if request.cuisine and restaurant.get("cuisine", "").lower() != request.cuisine.lower():
-            continue
-
-        query = request.query.lower()
+        if cuisine:
+            if restaurant.get("cuisine", "").lower() != cuisine.lower():
+                continue
 
         if query:
             text = (
                 dish.get("name", "") + " " +
                 restaurant.get("name", "") + " " +
-                restaurant.get("cuisine", "")
+                restaurant.get("cuisine", "") + " " +
+                restaurant.get("description", "")
             ).lower()
 
             if query not in text:
@@ -237,23 +275,42 @@ def search_food(
             "restaurant": restaurant
         })
 
+    return result
+
+
+@app.post("/api/search")
+def search_food(
+    request: SearchRequest,
+    authorization: str = Header(None)
+):
+    get_user(authorization)
+
+    result = search_food_data(
+        query=request.query,
+        city=request.city,
+        diet=request.diet,
+        allergens=request.allergens,
+        budget=request.budget,
+        cuisine=request.cuisine
+    )
+
     return {
         "count": len(result),
         "results": result[:100]
     }
 
 
-# -------------------------
+# ==========================================
 # CART
-# -------------------------
+# ==========================================
 
 @app.post("/api/cart/add")
 def add_to_cart(
     item: CartItem,
     authorization: str = Header(None)
 ):
-    token = authorization.replace("Bearer ", "").strip()
-    profile = get_user(authorization)
+    token = get_token(authorization)
+    profile = users[token]
 
     dish = dish_map.get(item.dish_id)
 
@@ -267,6 +324,12 @@ def add_to_cart(
         raise HTTPException(
             status_code=400,
             detail="Diet or allergen restriction"
+        )
+
+    if dish.get("price", 0) * item.quantity > profile.get("budget", 500):
+        raise HTTPException(
+            status_code=400,
+            detail="Dish quantity exceeds budget"
         )
 
     cart = carts.setdefault(token, [])
@@ -292,11 +355,8 @@ def add_to_cart(
 
 
 @app.get("/api/cart")
-def view_cart(
-    authorization: str = Header(None)
-):
-    token = authorization.replace("Bearer ", "").strip()
-    get_user(authorization)
+def view_cart(authorization: str = Header(None)):
+    token = get_token(authorization)
 
     cart = carts.get(token, [])
     result = []
@@ -323,17 +383,33 @@ def view_cart(
     }
 
 
-# -------------------------
+@app.delete("/api/cart")
+def clear_cart(authorization: str = Header(None)):
+    token = get_token(authorization)
+    carts[token] = []
+
+    return {"message": "Cart cleared"}
+
+
+# ==========================================
+# RESTAURANT OPEN CHECK
+# ==========================================
+
+def restaurant_open(restaurant):
+    return restaurant.get("is_open", True)
+
+
+# ==========================================
 # ORDER PREVIEW
-# -------------------------
+# ==========================================
 
 @app.post("/api/order/preview")
 def preview_order(
     request: PreviewRequest,
     authorization: str = Header(None)
 ):
-    token = authorization.replace("Bearer ", "").strip()
-    profile = get_user(authorization)
+    token = get_token(authorization)
+    profile = users[token]
 
     cart = carts.get(token, [])
 
@@ -358,6 +434,16 @@ def preview_order(
             raise HTTPException(
                 status_code=400,
                 detail="Diet or allergen restriction"
+            )
+
+        restaurant = restaurant_map.get(
+            dish.get("restaurant_id"), {}
+        )
+
+        if not restaurant_open(restaurant):
+            raise HTTPException(
+                status_code=400,
+                detail="Restaurant is currently closed"
             )
 
         total += dish.get("price", 0) * item["quantity"]
@@ -387,17 +473,16 @@ def preview_order(
     }
 
 
-# -------------------------
+# ==========================================
 # PLACE ORDER
-# -------------------------
+# ==========================================
 
 @app.post("/api/order/place")
 def place_order(
     request: ConfirmRequest,
     authorization: str = Header(None)
 ):
-    token = authorization.replace("Bearer ", "").strip()
-    get_user(authorization)
+    token = get_token(authorization)
 
     confirmation = confirmations.get(
         request.confirmation_id
@@ -435,6 +520,7 @@ def place_order(
     }
 
     carts[token] = []
+
     del confirmations[request.confirmation_id]
 
     return {
@@ -443,17 +529,16 @@ def place_order(
     }
 
 
-# -------------------------
+# ==========================================
 # TRACK ORDER
-# -------------------------
+# ==========================================
 
 @app.get("/api/order/{order_id}")
 def track_order(
     order_id: str,
     authorization: str = Header(None)
 ):
-    token = authorization.replace("Bearer ", "").strip()
-    get_user(authorization)
+    token = get_token(authorization)
 
     order = orders.get(order_id)
 
@@ -472,17 +557,16 @@ def track_order(
     return order
 
 
-# -------------------------
+# ==========================================
 # CANCEL ORDER
-# -------------------------
+# ==========================================
 
 @app.post("/api/order/{order_id}/cancel")
 def cancel_order(
     order_id: str,
     authorization: str = Header(None)
 ):
-    token = authorization.replace("Bearer ", "").strip()
-    get_user(authorization)
+    token = get_token(authorization)
 
     order = orders.get(order_id)
 
@@ -510,3 +594,269 @@ def cancel_order(
         "message": "Order cancelled",
         "order": order
     }
+
+
+# ==========================================
+# MCP TOOLS
+# ==========================================
+
+@mcp.tool()
+def search_restaurants(
+    city: str = "Bengaluru",
+    cuisine: str = "",
+    query: str = ""
+) -> list:
+    """Search restaurants by city, cuisine and name."""
+
+    results = []
+
+    for restaurant in restaurants:
+        if city and restaurant.get("city", "").lower() != city.lower():
+            continue
+
+        if cuisine and restaurant.get("cuisine", "").lower() != cuisine.lower():
+            continue
+
+        if query:
+            text = (
+                restaurant.get("name", "") + " " +
+                restaurant.get("description", "")
+            ).lower()
+
+            if query.lower() not in text:
+                continue
+
+        results.append(restaurant)
+
+    return results[:50]
+
+
+@mcp.tool()
+def get_menu(restaurant_id: str) -> list:
+    """Get restaurant menu using restaurant ID."""
+
+    if restaurant_id not in restaurant_map:
+        return []
+
+    return [
+        dish for dish in dishes
+        if dish.get("restaurant_id") == restaurant_id
+    ]
+
+
+@mcp.tool()
+def add_to_cart(
+    user_token: str,
+    dish_id: str,
+    quantity: int = 1
+) -> dict:
+    """Add a dish to cart after diet and allergen safety checks."""
+
+    profile = get_user("Bearer " + user_token)
+
+    if quantity < 1 or quantity > 20:
+        return {"error": "Quantity must be between 1 and 20"}
+
+    dish = dish_map.get(dish_id)
+
+    if not dish:
+        return {"error": "Dish not found"}
+
+    if not safe_dish(dish, profile):
+        return {"error": "Diet or allergen restriction"}
+
+    if dish.get("price", 0) * quantity > profile.get("budget", 500):
+        return {"error": "Dish quantity exceeds budget"}
+
+    cart = carts.setdefault(user_token, [])
+
+    for item in cart:
+        if item["dish_id"] == dish_id:
+            item["quantity"] += quantity
+
+            return {
+                "message": "Cart quantity updated",
+                "cart": cart
+            }
+
+    cart.append({
+        "dish_id": dish_id,
+        "quantity": quantity
+    })
+
+    return {
+        "message": "Added to cart",
+        "cart": cart
+    }
+
+
+@mcp.tool()
+def view_cart(user_token: str) -> dict:
+    """View cart items and total price."""
+
+    get_user("Bearer " + user_token)
+
+    cart = carts.get(user_token, [])
+    items = []
+    total = 0
+
+    for item in cart:
+        dish = dish_map.get(item["dish_id"])
+
+        if not dish:
+            continue
+
+        subtotal = dish.get("price", 0) * item["quantity"]
+        total += subtotal
+
+        items.append({
+            "dish": dish,
+            "quantity": item["quantity"],
+            "subtotal": subtotal
+        })
+
+    return {
+        "items": items,
+        "total": total
+    }
+
+
+@mcp.tool()
+def preview_order(user_token: str) -> dict:
+    """Preview order total and create a five-minute confirmation ID."""
+
+    profile = get_user("Bearer " + user_token)
+    cart = carts.get(user_token, [])
+
+    if not cart:
+        return {"error": "Cart is empty"}
+
+    total = 0
+
+    for item in cart:
+        dish = dish_map.get(item["dish_id"])
+
+        if not dish:
+            return {"error": "Dish not found"}
+
+        if not safe_dish(dish, profile):
+            return {"error": "Diet or allergen restriction"}
+
+        restaurant = restaurant_map.get(
+            dish.get("restaurant_id"), {}
+        )
+
+        if not restaurant_open(restaurant):
+            return {"error": "Restaurant is currently closed"}
+
+        total += dish.get("price", 0) * item["quantity"]
+
+    if total > profile.get("budget", 500):
+        return {"error": "Order exceeds user budget"}
+
+    confirmation_id = str(uuid4())
+
+    confirmations[confirmation_id] = {
+        "token": user_token,
+        "total": total,
+        "cart": list(cart),
+        "expires": datetime.now(timezone.utc)
+        + timedelta(minutes=5)
+    }
+
+    return {
+        "confirmation_id": confirmation_id,
+        "total": total,
+        "items": cart,
+        "message": "Explicit user confirmation required"
+    }
+
+
+@mcp.tool()
+def place_order(
+    user_token: str,
+    confirmation_id: str
+) -> dict:
+    """Place order only after valid preview confirmation."""
+
+    get_user("Bearer " + user_token)
+
+    confirmation = confirmations.get(confirmation_id)
+
+    if not confirmation:
+        return {"error": "Invalid confirmation ID"}
+
+    if confirmation["token"] != user_token:
+        return {"error": "Confirmation belongs to another user"}
+
+    if datetime.now(timezone.utc) > confirmation["expires"]:
+        del confirmations[confirmation_id]
+        return {"error": "Confirmation expired"}
+
+    order_id = str(uuid4())
+
+    orders[order_id] = {
+        "order_id": order_id,
+        "user_token": user_token,
+        "items": confirmation["cart"],
+        "total": confirmation["total"],
+        "status": "confirmed",
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+
+    carts[user_token] = []
+    del confirmations[confirmation_id]
+
+    return orders[order_id]
+
+
+@mcp.tool()
+def track_order(
+    user_token: str,
+    order_id: str
+) -> dict:
+    """Track order status."""
+
+    get_user("Bearer " + user_token)
+
+    order = orders.get(order_id)
+
+    if not order:
+        return {"error": "Order not found"}
+
+    if order["user_token"] != user_token:
+        return {"error": "Not your order"}
+
+    return order
+
+
+@mcp.tool()
+def cancel_order(
+    user_token: str,
+    order_id: str
+) -> dict:
+    """Cancel a confirmed order."""
+
+    get_user("Bearer " + user_token)
+
+    order = orders.get(order_id)
+
+    if not order:
+        return {"error": "Order not found"}
+
+    if order["user_token"] != user_token:
+        return {"error": "Not your order"}
+
+    if order["status"] != "confirmed":
+        return {"error": "Order cannot be cancelled"}
+
+    order["status"] = "cancelled"
+
+    return order
+
+
+# ==========================================
+# MCP STREAMABLE HTTP
+# ==========================================
+
+app.mount("/mcp", mcp.streamable_http_app())
